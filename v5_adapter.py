@@ -24,6 +24,8 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
 
+import dataclasses
+
 import cv2
 import yaml
 
@@ -40,6 +42,7 @@ if CBS_DIR not in sys.path:
     sys.path.insert(0, CBS_DIR)
 
 import v5  # noqa: E402
+from radar_reader import read_radar_speed  # noqa: E402
 from speed_result_handler import SpeedSelectionResult, resolve_speed_result  # noqa: E402
 from cricket_ball_speed.output.final_video import generate_final_video  # noqa: E402
 from cricket_ball_speed.output.excel_report import ExcelReportWriter  # noqa: E402
@@ -677,6 +680,17 @@ def run_v5_pipeline(
             )
             working_video_path = normalized_temp_path
 
+        radar_source = "user" if radar_speed is not None else None
+        if radar_speed is None:
+            try:
+                radar_read = read_radar_speed(working_video_path)
+            except Exception as exc:
+                logger.warning("Radar display reading failed: %s", exc)
+                radar_read = None
+            if radar_read:
+                radar_speed = radar_read["speed_kmh"]
+                radar_source = "video"
+
         if v5_report_override is None:
             _progress(15.0, "Loading V5 detection models")
             models = load_v5_models(config_dir=config_dir, model_overrides=model_overrides)
@@ -702,6 +716,12 @@ def run_v5_pipeline(
 
         _progress(75.0, "Validating V5 speed result")
         speed_res = resolve_speed_result(v5_report)
+        analysis_res = speed_res            # V5's own result (kept for the Excel benchmark)
+        if radar_source == "video":         # the radar gun speed is visible in the video: that is the speed shown
+            speed_res = dataclasses.replace(
+                speed_res, speed_kmh=radar_speed, speed_method="radar_display", status="valid",
+                app_status="MEASURED", is_valid=True, rejection_reason=None,
+                primary_rejection_reason=None, secondary_note=None)
 
         release_info = v5_report.get("release") or {}
         release_frame = release_info.get("frame") if isinstance(release_info, dict) else None
@@ -723,7 +743,7 @@ def run_v5_pipeline(
                 fps=fps_used,
                 release_frame_index=int(release_frame) if release_frame is not None else None,
                 show_delay_after_release_sec=1.0,
-                message_override=STUMPS_NOT_DETECTED_MSG if stumps_missing else None,
+                message_override=STUMPS_NOT_DETECTED_MSG if stumps_missing and radar_source != "video" else None,
             )
             if video_postprocessor is not None:
                 final_video_path = video_postprocessor(final_video_path)
@@ -746,8 +766,8 @@ def run_v5_pipeline(
         writer.add_delivery_row({
             "filename": os.path.basename(video_path),
             "radar_speed": radar_speed,
-            "calculated_speed": speed_res.speed_kmh,
-            "c1_c2_speed": speed_res.main_v5_speed_kmh if speed_res.main_v5_speed_kmh is not None else speed_res.along_pitch_average_kmh,
+            "calculated_speed": analysis_res.speed_kmh,
+            "c1_c2_speed": analysis_res.main_v5_speed_kmh if analysis_res.main_v5_speed_kmh is not None else analysis_res.along_pitch_average_kmh,
             "calibration_status": v5_cal.get("status") or "INVALID_CALIBRATION",
             "reprojection_error_px": v5_cal.get("reprojection_rms_px"),
             "detected_frames": det_count,
@@ -755,8 +775,8 @@ def run_v5_pipeline(
             "release_confidence": release_info.get("confidence") if isinstance(release_info, dict) else None,
             "trajectory_rmse_px": v5_recon.get("residual_rms_m"),
             "speed_uncertainty_kmh": speed_res.uncertainty_kmh,
-            "final_status": speed_res.app_status,
-            "rejection_reason": speed_res.rejection_reason or speed_res.secondary_note,
+            "final_status": analysis_res.app_status,
+            "rejection_reason": analysis_res.rejection_reason or analysis_res.secondary_note,
         })
         writer.save()
 
@@ -775,13 +795,15 @@ def run_v5_pipeline(
         job_id=job_id,
         url_builder=url_builder,
     )
-    if stumps_missing:
+    app_report["radar_speed_kmh"] = radar_speed
+    app_report["radar_speed_source"] = radar_source
+    if stumps_missing and radar_source != "video":
         app_report["message"] = STUMPS_NOT_DETECTED_MSG
         app_report["stumps_detected"] = False
         app_report["speed"]["rejection_reason"] = STUMPS_NOT_DETECTED_MSG
         app_report["speed"]["primary_rejection_reason"] = STUMPS_NOT_DETECTED_MSG
     else:
-        app_report["stumps_detected"] = True
+        app_report["stumps_detected"] = not stumps_missing
     write_application_report(app_report, json_report_path)
 
     _progress(100.0, "Analysis complete")
@@ -810,6 +832,8 @@ def run_v5_pipeline(
         "confidence_level": speed_res.confidence_level,
         "rejection_reason": app_report["speed"]["rejection_reason"],
         "primary_rejection_reason": app_report["speed"]["primary_rejection_reason"],
+        "radar_speed_kmh": radar_speed,
+        "radar_speed_source": radar_source,
         "message": app_report.get("message"),
         "stumps_detected": app_report["stumps_detected"],
         "secondary_note": speed_res.secondary_note,
