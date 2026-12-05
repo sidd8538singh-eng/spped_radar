@@ -30,6 +30,7 @@ _DIGITS = {
     (1, 1, 1, 1, 0, 1, 1): 9,
 }
 _DETECT_WIDTH = 540
+_LCD_HEIGHT = 150
 
 
 def find_lcd(frame: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
@@ -73,20 +74,26 @@ def _shear(mask: np.ndarray, s: float) -> np.ndarray:
 
 
 def _digit_mask(gray: np.ndarray) -> Optional[np.ndarray]:
-    """Dark (lit) segments of the LCD as 255; ghost segments and the background stay 0."""
+    """Dark (lit) segments of the LCD as 255; ghost segments and the background stay 0.
+    Each pixel is compared with the local LCD background, so uneven lighting / viewing angle
+    (which makes the top and bottom bars of a digit paler) does not hide segments."""
     h, w = gray.shape
-    my, mx = int(h * 0.07), int(w * 0.05)
-    roi = cv2.GaussianBlur(gray[my:h - my, mx:w - mx], (3, 3), 0)
-    lit, bg = np.percentile(roi, 3), np.percentile(roi, 80)
-    if bg - lit < 55:
+    k = int(h * 0.35) | 1
+    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bg = cv2.GaussianBlur(bg, (0, 0), k / 4.0)
+    ratio = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32) / np.maximum(bg, 1).astype(np.float32)
+    my, mx = max(1, int(h * 0.015)), max(1, int(w * 0.015))
+    roi = ratio[my:h - my, mx:w - mx]
+    if np.percentile(roi, 3) > 0.78:             # nothing clearly darker than the background: no lit digits
         return None
-    inner = (roi < lit + 0.4 * (bg - lit)).astype(np.uint8) * 255
-    # LCD edge shading touches the border of the crop; the digits never do
+    inner = (roi < 0.8).astype(np.uint8) * 255
+    # LCD edge shading forms long strips along the border of the crop; a digit never does
     n, labels, stats, _ = cv2.connectedComponentsWithStats(inner, connectivity=8)
     ih, iw = inner.shape
     for i in range(1, n):
         cx, cy, cw, ch = stats[i][:4]
-        if cx <= 0 or cy <= 0 or cx + cw >= iw or cy + ch >= ih:
+        touches = cx <= 0 or cy <= 0 or cx + cw >= iw or cy + ch >= ih
+        if touches and (cw > 0.35 * iw or ch > 0.9 * ih):      # a long strip along the LCD edge, not a digit
             inner[labels == i] = 0
     mask = np.zeros_like(gray)
     mask[my:h - my, mx:w - mx] = inner
@@ -105,6 +112,9 @@ def read_lcd(frame: np.ndarray, box: Tuple[int, int, int, int]) -> Optional[int]
     """Decode the speed from the LCD region, or None when it is not clearly readable."""
     x, y, w, h = box
     gray = cv2.cvtColor(frame[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
+    f = _LCD_HEIGHT / float(h)                       # work at a fixed size: fast and independent of resolution
+    gray = cv2.resize(gray, (max(1, int(round(w * f))), _LCD_HEIGHT), interpolation=cv2.INTER_AREA)
+    h, w = gray.shape
     mask = _digit_mask(gray)
     if mask is None:
         return None
